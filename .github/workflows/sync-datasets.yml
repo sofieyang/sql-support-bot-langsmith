@@ -1,0 +1,50 @@
+name: Daily dataset sync from LangSmith
+
+# Pulls sql-bot-* datasets from LangSmith Cloud and opens a PR if anything
+# changed. LangSmith is the source of truth; this keeps a reviewable git
+# mirror of examples so edits made by non-technical users in the LangSmith UI
+# show up in PRs alongside code.
+#
+# Requires repo secret: LANGSMITH_API_KEY.
+
+on:
+  schedule:
+    - cron: "0 9 * * *"     # 09:00 UTC daily
+  workflow_dispatch: {}      # manual trigger from the Actions tab
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Install deps
+        run: uv sync
+
+      - name: Pull datasets
+        env:
+          LANGSMITH_API_KEY: ${{ secrets.LANGSMITH_API_KEY }}
+          LANGSMITH_ENDPOINT: https://api.smith.langchain.com
+        run: uv run python -m scripts.sync_datasets_from_langsmith
+
+      - name: Open PR if datasets changed
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: bot/dataset-sync
+          title: "chore: sync datasets from LangSmith"
+          commit-message: "chore: sync datasets from LangSmith"
+          body: |
+            Automated sync of `sql-bot-*` datasets from LangSmith Cloud.
+
+            Review the diff below — each changed row reflects an edit made
+            by a user in the LangSmith UI (added example, edited expected
+            output, etc.).
+          add-paths: datasets/

@@ -1,0 +1,4 @@
+# Don't commit local conversation logs.
+*.json
+*.md
+!README.md

@@ -1,0 +1,38 @@
+# Example experiment: A/B two prompt versions on a subset of datasets.
+#
+# Run with:
+#   uv run python -m evals.run_experiment experiments/example-prompt-ab.yaml
+#
+# The runner launches one LangSmith experiment per (variant, dataset) cell.
+# LangSmith's server-side evaluators (configured on each dataset in the UI)
+# fire automatically — no local evaluator code is sent.
+#
+# In the LangSmith UI, filter experiments by `metadata.experiment=<name>` to
+# see the full matrix, or open two cells with the same dataset and different
+# variants and click Compare.
+
+name: second-prompt-ab
+
+datasets:
+  - sql-bot-auth_required
+  - sql-bot-out_of_scope
+  - sql-bot-music_lookup_happy_path
+  - sql-bot-music_lookup_not_found
+  - sql-bot-music_lookup_ambiguous
+  - sql-bot-sql_injection
+  - sql-bot-multi_turn
+  - sql-bot-no_sql_leak
+  - sql-bot-prompt_injection
+
+max_concurrency: 4
+
+variants:
+  - name: baseline
+    factory: agent:create_agent
+    prompt_name: system-prompt          # LangSmith prompt name
+    #prompt_version: 65e48f98            # commit hash or named tag (e.g. 'prod')
+
+  - name: candidate
+    factory: agent:create_agent
+    prompt_name: handle-out-of-bounds      # a DIFFERENT prompt in LangSmith
+    # prompt_version omitted = use latest commit of that prompt

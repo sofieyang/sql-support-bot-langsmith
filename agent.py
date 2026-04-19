@@ -9,11 +9,14 @@ Built with DeepAgents - the agent autonomously decides which tools to use.
 """
 
 from dotenv import load_dotenv
+import os
 import sqlite3
 import requests
 from langchain_community.utilities.sql_database import SQLDatabase
 from langchain_core.tools import tool
-from langchain_openai import ChatOpenAI
+from langsmith import Client, uuid7
+
+from conversation_logger import ConversationLogger
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 from deepagents import create_deep_agent
@@ -91,39 +94,72 @@ def get_customer_info(customer_id: int):
     return db.run(f"SELECT * FROM Customer WHERE CustomerID = {customer_id};")
 
 
-def create_agent():
+PROMPT_NAME = "system-prompt"
+
+
+def _extract_text(message_content) -> str:
+    """Flatten a LangChain message ``content`` to a plain string.
+
+    Some model providers (notably OpenAI's Responses API) return ``content``
+    as a list of typed blocks like ``[{"type": "text", "text": "..."}]``.
+    For terminal display and the local conversation log we just want the
+    user-facing text.
+    """
+    if isinstance(message_content, str):
+        return message_content
+    if isinstance(message_content, list):
+        parts = []
+        for block in message_content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(block.get("text", ""))
+            elif isinstance(block, str):
+                parts.append(block)
+        return "\n".join(p for p in parts if p)
+    return str(message_content)
+
+
+def create_agent(prompt_version: str | None = None, prompt_name: str | None = None):
     """
     Create a DeepAgent with all tools.
-    The agent autonomously decides which tools to use based on the user's query.
+
+    The system prompt is version-controlled in LangSmith. By default this
+    pulls the LATEST commit of the prompt named ``PROMPT_NAME`` so prompt
+    edits made in the LangSmith Playground are picked up automatically.
+    Pass ``prompt_version`` (a commit hash or named tag) to pin a specific
+    version. Pass ``prompt_name`` to point at a different LangSmith prompt
+    entirely (used by experiment variants).
+
+    Returns:
+        (agent, resolved_commit_hash) - the resolved hash is the actual prompt
+        version that was loaded, so callers can record exactly what ran.
     """
-    system_prompt = """You are a helpful customer service representative for a music store.
+    client = Client()
 
-You can help customers in two main ways:
+    name = prompt_name or PROMPT_NAME
+    identifier = f"{name}:{prompt_version}" if prompt_version else name
+    commit = client.pull_prompt_commit(identifier)
+    resolved_hash = commit.commit_hash
 
-1. **Music inquiries**: Help customers find information about songs, albums, and artists in our catalog.
-   - Use get_albums_by_artist to find albums by a specific artist
-   - Use get_tracks_by_artist to find songs by an artist
-   - Use check_for_songs to search for songs by title
-   - When searching, the tools may return similar matches if exact matches aren't found
-
-2. **Account management**: Help customers access their account information.
-   - Use get_customer_info to look up customer details (requires customer ID)
-   - Always ask for the customer ID before invoking the tool
-
-Be polite, helpful, and guide customers to provide any information you need (like customer ID) before calling tools."""
+    prompt = client.pull_prompt(
+        f"{name}:{resolved_hash}",
+        include_model=True,
+        secrets={"OPENAI_API_KEY": os.environ["OPENAI_API_KEY"]},
+    )
+    prompt_template, model = prompt.steps
+    system_prompt = prompt_template.messages[0].prompt.template
 
     agent = create_deep_agent(
-        model=ChatOpenAI(model="gpt-4o", temperature=0),
+        model=model,
         tools=[
             get_albums_by_artist,
             get_tracks_by_artist,
             check_for_songs,
-            get_customer_info
+            get_customer_info,
         ],
-        system_prompt=system_prompt
+        system_prompt=system_prompt,
     )
 
-    return agent
+    return agent, resolved_hash
 
 
 # Main entry point
@@ -131,30 +167,66 @@ if __name__ == "__main__":
     print("=== SQL Support Bot with DeepAgents ===\n")
     print("Initializing agent...\n")
 
-    agent = create_agent()
+    agent, prompt_version = create_agent()
 
-    print("Agent ready! Type 'quit' to exit.\n")
+    # One thread per REPL session: every turn in this CLI run is grouped
+    # together under a single Thread in the LangSmith UI.
+    # See: https://docs.langchain.com/langsmith/threads
+    thread_id = str(uuid7())
+    project = os.environ.get("LANGSMITH_PROJECT", "default")
 
-    # Interactive loop
+    # Best-effort fetch of org_id so we can build a deep-linkable URL.
+    org_id = None
+    try:
+        api_key = os.environ.get("LANGSMITH_API_KEY", "")
+        api_url = os.environ.get("LANGSMITH_ENDPOINT", "https://api.smith.langchain.com")
+        r = requests.get(f"{api_url}/orgs/current", headers={"x-api-key": api_key}, timeout=5)
+        if r.ok:
+            org_id = r.json().get("id")
+    except Exception:
+        pass
+
+    logger = ConversationLogger(
+        thread_id=thread_id,
+        prompt_version=prompt_version,
+        langsmith_project=project,
+        langsmith_org_id=org_id,
+    )
+
+    print(f"Agent ready (system prompt: {PROMPT_NAME}:{prompt_version[:8]}). Type 'quit' to exit.")
+    print(f"Thread ID:  {thread_id}")
+    print(f"Local log:  {logger.path}")
+    print(f"LangSmith:  {logger._payload['langsmith_threads_url']}\n")
+
     conversation_history = []
+    invoke_config = {
+        "metadata": {
+            "thread_id": thread_id,
+            "session_type": "cli",
+        }
+    }
 
-    while True:
-        user_input = input("You: ")
-        if user_input.lower() in ['quit', 'exit', 'q']:
-            print("Goodbye!")
-            break
+    try:
+        while True:
+            user_input = input("You: ")
+            if user_input.lower() in ['quit', 'exit', 'q']:
+                print("Goodbye!")
+                break
 
-        conversation_history.append({"role": "user", "content": user_input})
+            conversation_history.append({"role": "user", "content": user_input})
+            logger.add_turn("user", user_input)
 
-        # Invoke the agent
-        result = agent.invoke({"messages": conversation_history})
+            result = agent.invoke({"messages": conversation_history}, config=invoke_config)
 
-        # Extract the latest AI response
-        if result and "messages" in result:
-            ai_message = result["messages"][-1]
-            ai_content = ai_message.content if hasattr(ai_message, 'content') else str(ai_message)
+            if result and "messages" in result:
+                ai_message = result["messages"][-1]
+                raw_content = ai_message.content if hasattr(ai_message, 'content') else str(ai_message)
+                ai_text = _extract_text(raw_content)
 
-            print(f"\nAssistant: {ai_content}\n")
+                print(f"\nAssistant: {ai_text}\n")
 
-            # Add to conversation history
-            conversation_history.append({"role": "assistant", "content": ai_content})
+                conversation_history.append({"role": "assistant", "content": ai_text})
+                logger.add_turn("assistant", ai_text)
+    finally:
+        logger.close()
+        print(f"Session log saved: {logger.path}")

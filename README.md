@@ -49,3 +49,26 @@ Then open `agent.ipynb` and run cells sequentially to interact with the agent.
 - **Database**: Uses the Chinook database (downloads automatically on first run)
 - **Tools**: Agent has access to 4 tools for searching music and looking up customer info
 - **Routing**: DeepAgents automatically decides which tool(s) to use based on the query
+
+## Evaluating the Agent
+
+Prompts, datasets, and evaluators all live in **LangSmith Cloud** (source of
+truth). Experiment specs live in this repo as YAML, so the matrix of
+variants × datasets is reviewable in a PR and reproducible from a git SHA.
+
+```bash
+# run a matrix (variant × dataset) defined in YAML
+uv run python -m evals.run_experiment experiments/example-prompt-ab.yaml
+
+# mirror LangSmith datasets into datasets/*.jsonl (happens nightly via GH Action)
+uv run python -m scripts.sync_datasets_from_langsmith
+```
+
+Server-side evaluators configured on each dataset in LangSmith fire
+automatically — the runner does not send local evaluator code.
+
+See [`experiments/README.md`](experiments/README.md) for the YAML schema,
+branch-based code experiments, and the compare workflow. The files in
+[`evals/`](evals/) — `evaluators.py`, `run_evals.py`, `upload_datasets.py` —
+are the **legacy local-first flow** and are kept for reference; new work
+should use `run_experiment.py` + LangSmith-native datasets and evaluators.

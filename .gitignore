@@ -3,3 +3,11 @@ venv/
 .venv/
 __pycache__/
 .langgraph_api/
+
+# Claude Code local state
+.claude/
+
+# Runtime conversation logs (keep the README)
+conversation_logs/*.json
+conversation_logs/*.txt
+example_conversation.txt
