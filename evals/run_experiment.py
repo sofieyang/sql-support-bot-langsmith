@@ -195,18 +195,36 @@ def run_cell(
 
 
 def poll_feedback_stats(
-    client: Client, experiment_name: str, timeout: float = 120, poll: float = 6
+    client: Client,
+    experiment_name: str,
+    timeout: float = 180,
+    poll: float = 8,
+    stable_for: int = 2,
 ) -> dict[str, dict]:
-    """Poll the experiment's project until feedback stats are populated."""
+    """Poll the experiment's project until feedback stats stabilize.
+
+    Waits until the set of evaluator keys is unchanged for ``stable_for``
+    consecutive polls (or until ``timeout``). This avoids returning half-
+    populated stats when only the fastest evaluator has finished so far.
+    """
     deadline = time.time() + timeout
     last: dict[str, dict] = {}
+    last_keys: frozenset = frozenset()
+    stable_count = 0
     while time.time() < deadline:
         try:
             proj = client.read_project(project_name=experiment_name, include_stats=True)
             stats = getattr(proj, "feedback_stats", None) or {}
-            if stats:
+            keys = frozenset(stats.keys())
+            if keys and keys == last_keys:
+                stable_count += 1
+                if stable_count >= stable_for:
+                    return stats
+            else:
+                stable_count = 0
+            if keys:
                 last = stats
-                return last
+                last_keys = keys
         except Exception:
             pass
         time.sleep(poll)
@@ -245,11 +263,16 @@ def write_markdown_report(
         (c["variant"], c["dataset"]): c for c in cells
     }
 
+    try:
+        spec_display = spec_path.resolve().relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        spec_display = spec_path.as_posix()
+
     lines: list[str] = []
     L = lines.append
     L(f"# Experiment: {spec['name']}")
     L("")
-    L(f"- Spec: `{spec_path.relative_to(REPO_ROOT)}`")
+    L(f"- Spec: `{spec_display}`")
     L(f"- Run at: {datetime.now(timezone.utc).isoformat(timespec='seconds')}")
     L(f"- Git: `{git_branch}` @ `{git_sha[:8]}`")
     L(f"- Variants: {', '.join(variants)}")
@@ -339,8 +362,14 @@ def main() -> None:
     parser.add_argument(
         "--feedback-timeout",
         type=int,
-        default=120,
-        help="Seconds to wait for server-side evaluators to populate stats (default 120).",
+        default=180,
+        help="Seconds to wait for server-side evaluators to populate stats (default 180).",
+    )
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="Skip running experiments; rebuild the MD report from the most "
+             "recent LangSmith projects matching this spec's metadata.",
     )
     args = parser.parse_args()
 
@@ -387,9 +416,52 @@ def main() -> None:
     cells: list[dict] = []
     failed_variants: list[tuple[str, str]] = []
 
-    for i, v in enumerate(variants, 1):
+    if args.report_only:
+        print("Report-only mode: looking up most recent LangSmith projects for this spec.\n")
+        for v in variants:
+            vname = v["name"]
+            for d in datasets:
+                # Find the most recent project matching (experiment, variant, dataset).
+                match = None
+                try:
+                    projects = list(client.list_projects(
+                        reference_dataset_name=d,
+                        metadata={"experiment": name, "variant": vname, "dataset": d},
+                        limit=50,
+                    ))
+                    projects = sorted(
+                        projects,
+                        key=lambda p: getattr(p, "start_time", None) or "",
+                        reverse=True,
+                    )
+                    match = projects[0] if projects else None
+                except Exception as e:  # noqa: BLE001
+                    print(f"  [WARN] lookup failed for {vname} × {d}: {e}")
+
+                if match is None:
+                    print(f"  [MISS] {vname} × {d} — no matching project")
+                    continue
+
+                ds = client.read_dataset(dataset_name=d)
+                url = f"https://smith.langchain.com/datasets/{ds.id}/compare?selectedSessions={match.name}"
+                cells.append({
+                    "variant": vname,
+                    "dataset": d,
+                    "experiment": match.name,
+                    "url": url,
+                    "stats": {},
+                })
+                print(f"  [FOUND] {vname} × {d} → {match.name}")
+        print()
+        # Fall through to the feedback-polling + report-writing block below,
+        # skipping the run-cells loop.
+        variants_to_run: list[dict] = []
+    else:
+        variants_to_run = variants
+
+    for i, v in enumerate(variants_to_run, 1):
         vname = v["name"]
-        print(f"[{i}/{len(variants)}] Building variant '{vname}' (factory={v['factory']})")
+        print(f"[{i}/{len(variants_to_run)}] Building variant '{vname}' (factory={v['factory']})")
         try:
             agent, prompt_version = build_variant(v)
         except Exception as e:  # noqa: BLE001
